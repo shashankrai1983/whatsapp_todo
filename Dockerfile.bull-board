@@ -1,0 +1,56 @@
+# Bull Board Dashboard
+FROM node:20-alpine
+
+WORKDIR /app
+
+# Install bull-board
+RUN npm init -y && \
+    npm install @bull-board/express express ioredis
+
+# Create dashboard script
+RUN cat > index.js << 'EOF'
+const express = require('express');
+const { createBullBoard } = require('@bull-board/api');
+const { BullMQAdapter } = require('@bull-board/api/bullMQAdapter');
+const { ExpressAdapter } = require('@bull-board/express');
+const { Queue } = require('bullmq');
+const IORedis = require('ioredis');
+
+const connection = new IORedis(process.env.REDIS_URL || 'redis://localhost:6379', {
+  maxRetriesPerRequest: null,
+});
+
+const reminderQueue = new Queue('reminders', { connection });
+const mediaQueue = new Queue('media', { connection });
+const maintenanceQueue = new Queue('maintenance', { connection });
+
+const serverAdapter = new ExpressAdapter();
+serverAdapter.setBasePath('/');
+
+createBullBoard({
+  queues: [
+    new BullMQAdapter(reminderQueue),
+    new BullMQAdapter(mediaQueue),
+    new BullMQAdapter(maintenanceQueue),
+  ],
+  serverAdapter,
+});
+
+const app = express();
+app.use('/', serverAdapter.getRouter());
+
+const port = process.env.PORT || 3001;
+app.listen(port, () => {
+  console.log(`Bull Board listening on port ${port}`);
+});
+EOF
+
+# Create non-root user
+RUN addgroup -g 1001 -S nodejs && \
+    adduser -S nodejs -u 1001
+
+USER nodejs
+
+EXPOSE 3001
+
+CMD ["node", "index.js"]

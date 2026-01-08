@@ -1,0 +1,169 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Team {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @db.VarChar(100)
+  joinCode  String   @unique @map("join_code") @db.VarChar(6)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  members TeamMember[]
+  todos   Todo[]
+  tags    Tag[]
+
+  @@map("teams")
+}
+
+model User {
+  id            String    @id @default(uuid()) @db.Uuid
+  phoneNumber   String    @unique @map("phone_number") @db.VarChar(15)
+  name          String?   @db.VarChar(100)
+  timezone      String    @default("UTC") @db.VarChar(50)
+  onboarded     Boolean   @default(false)
+  lastMessageAt DateTime? @map("last_message_at") @db.Timestamptz
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  teamMemberships TeamMember[]
+  createdTodos    Todo[]       @relation("TodoCreator")
+  assignedTodos   Todo[]       @relation("TodoAssignee")
+  reminders       Reminder[]
+  syncQueue       SyncQueue[]
+
+  @@map("users")
+}
+
+model TeamMember {
+  id       String   @id @default(uuid()) @db.Uuid
+  teamId   String   @map("team_id") @db.Uuid
+  userId   String   @map("user_id") @db.Uuid
+  role     String   @default("member") @db.VarChar(20)
+  joinedAt DateTime @default(now()) @map("joined_at") @db.Timestamptz
+
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([teamId, userId])
+  @@index([userId])
+  @@index([teamId])
+  @@map("team_members")
+}
+
+model Todo {
+  id          String    @id @default(uuid()) @db.Uuid
+  teamId      String    @map("team_id") @db.Uuid
+  displayId   Int       @default(autoincrement()) @map("display_id")
+  title       String    @db.VarChar(500)
+  description String?   @db.Text
+  category    String?   @db.VarChar(50)
+  priority    String    @default("medium") @db.VarChar(10)
+  status      String    @default("pending") @db.VarChar(20)
+  createdById String    @map("created_by") @db.Uuid
+  assignedToId String?  @map("assigned_to") @db.Uuid
+  dueDate     DateTime? @map("due_date") @db.Timestamptz
+  completedAt DateTime? @map("completed_at") @db.Timestamptz
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  team        Team         @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  createdBy   User         @relation("TodoCreator", fields: [createdById], references: [id])
+  assignedTo  User?        @relation("TodoAssignee", fields: [assignedToId], references: [id])
+  attachments Attachment[]
+  reminders   Reminder[]
+  tags        TodoTag[]
+
+  @@unique([teamId, displayId])
+  @@index([teamId])
+  @@index([teamId, status])
+  @@index([assignedToId])
+  @@index([dueDate])
+  @@map("todos")
+}
+
+model Attachment {
+  id            String   @id @default(uuid()) @db.Uuid
+  todoId        String   @map("todo_id") @db.Uuid
+  mediaUrl      String   @map("media_url") @db.VarChar(500)
+  mediaType     String   @map("media_type") @db.VarChar(50)
+  filename      String?  @db.VarChar(255)
+  fileSize      Int?     @map("file_size")
+  clipEmbedding Json?    @map("clip_embedding")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  todo Todo @relation(fields: [todoId], references: [id], onDelete: Cascade)
+
+  @@index([todoId])
+  @@map("attachments")
+}
+
+model Reminder {
+  id                String    @id @default(uuid()) @db.Uuid
+  todoId            String    @map("todo_id") @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  remindAt          DateTime  @map("remind_at") @db.Timestamptz
+  type              String    @default("one_time") @db.VarChar(20)
+  recurrencePattern String?   @map("recurrence_pattern") @db.VarChar(100)
+  status            String    @default("pending") @db.VarChar(20)
+  snoozeCount       Int       @default(0) @map("snooze_count")
+  escalationLevel   Int       @default(0) @map("escalation_level")
+  jobId             String?   @map("job_id") @db.VarChar(100)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  todo Todo @relation(fields: [todoId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([remindAt])
+  @@index([userId, status])
+  @@map("reminders")
+}
+
+model Tag {
+  id        String   @id @default(uuid()) @db.Uuid
+  teamId    String   @map("team_id") @db.Uuid
+  name      String   @db.VarChar(50)
+  color     String   @default("#808080") @db.VarChar(7)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  team  Team      @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  todos TodoTag[]
+
+  @@unique([teamId, name])
+  @@index([teamId])
+  @@map("tags")
+}
+
+model TodoTag {
+  todoId String @map("todo_id") @db.Uuid
+  tagId  String @map("tag_id") @db.Uuid
+
+  todo Todo @relation(fields: [todoId], references: [id], onDelete: Cascade)
+  tag  Tag  @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([todoId, tagId])
+  @@map("todo_tags")
+}
+
+model SyncQueue {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  action     String    @db.VarChar(20)
+  entityType String    @map("entity_type") @db.VarChar(20)
+  entityId   String    @map("entity_id") @db.Uuid
+  payload    Json
+  status     String    @default("pending") @db.VarChar(20)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  syncedAt   DateTime? @map("synced_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@map("sync_queue")
+}
