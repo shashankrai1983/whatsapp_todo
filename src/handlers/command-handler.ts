@@ -4,6 +4,7 @@ import { evolutionApi } from "../services/evolution.js";
 import { userService } from "../services/user.js";
 import { todoService } from "../services/todo.js";
 import { teamService } from "../services/team.js";
+import { reminderService } from "../services/reminder.js";
 import * as chrono from "chrono-node";
 
 const logger = createChildLogger("command-handler");
@@ -943,27 +944,332 @@ async function handleJoin(ctx: CommandContext): Promise<void> {
   });
 }
 
-// === Reminder Commands (Stubs) ===
+// === Reminder Commands ===
 
 async function handleRemind(ctx: CommandContext): Promise<void> {
-  // TODO: Implement reminders (Issue #12)
-  await evolutionApi.sendText({
-    to: ctx.message.from,
-    text: "Reminders coming soon!\n\nUsage: !remind <#> <time>",
+  const { message, args, user } = ctx;
+
+  if (args.length === 0) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "Set a reminder for a todo.\n\nUsage:\n!remind <#> <time> - Set reminder\n!remind cancel <#> - Cancel reminder\n\nExamples:\n!remind 1 tomorrow 9am\n!remind 3 in 2 hours\n!remind 5 friday 5pm",
+    });
+    return;
+  }
+
+  const team = user.teams[0];
+  if (!team) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "You're not in any team.",
+    });
+    return;
+  }
+
+  // Handle !remind cancel <#>
+  if (args[0]?.toLowerCase() === "cancel") {
+    const todoRef = args[1];
+    if (!todoRef) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "Please specify a todo number.\n\nUsage: !remind cancel <#>",
+      });
+      return;
+    }
+
+    const displayId = parseInt(todoRef.replace("#", ""), 10);
+    if (isNaN(displayId)) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "Invalid todo number.",
+      });
+      return;
+    }
+
+    // Find and cancel reminder for this todo
+    const reminder = await reminderService.getByTodoDisplayId(
+      team.teamId,
+      displayId,
+      user.id,
+    );
+
+    if (!reminder) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: `No pending reminder found for todo #${displayId}.`,
+      });
+      return;
+    }
+
+    await reminderService.cancel(reminder.id);
+    await evolutionApi.sendText({
+      to: message.from,
+      text: `🔕 Reminder cancelled for #${displayId} "${reminder.todo.title}"`,
+    });
+    return;
+  }
+
+  // Handle !remind <#> <time>
+  const todoRef = args[0];
+  const timeText = args.slice(1).join(" ");
+
+  if (!todoRef || !timeText) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "Please specify a todo number and time.\n\nUsage: !remind <#> <time>\n\nExamples:\n!remind 1 tomorrow 9am\n!remind 3 in 2 hours",
+    });
+    return;
+  }
+
+  const displayId = parseInt(todoRef.replace("#", ""), 10);
+  if (isNaN(displayId)) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "Invalid todo number.",
+    });
+    return;
+  }
+
+  // Find the todo
+  const todo = await todoService.getByDisplayId(team.teamId, displayId);
+  if (!todo) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: `Todo #${displayId} not found.`,
+    });
+    return;
+  }
+
+  // Parse the time using chrono-node
+  const chronoResults = chrono.parse(timeText, new Date(), {
+    forwardDate: true,
+  });
+  const firstResult = chronoResults[0];
+
+  if (!firstResult) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: `Couldn't understand "${timeText}".\n\nTry something like:\n• tomorrow 9am\n• in 2 hours\n• friday 5pm\n• next monday at noon`,
+    });
+    return;
+  }
+
+  const remindAt = firstResult.start.date();
+
+  // Validate the time is in the future
+  if (remindAt.getTime() <= Date.now()) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "⚠️ Reminder time must be in the future.\n\nTry something like:\n• in 30 minutes\n• tomorrow 9am",
+    });
+    return;
+  }
+
+  // Check if reminder already exists for this todo
+  const existingReminder = await reminderService.getByTodoDisplayId(
+    team.teamId,
+    displayId,
+    user.id,
+  );
+
+  if (existingReminder) {
+    // Cancel the existing one and create new
+    await reminderService.cancel(existingReminder.id);
+  }
+
+  // Create the reminder
+  const reminder = await reminderService.create({
+    todoId: todo.id,
+    userId: user.id,
+    remindAt,
+    type: "one_time",
+  });
+
+  const formattedTime = formatReminderTime(remindAt);
+
+  await evolutionApi.sendButtons({
+    to: message.from,
+    text: `⏰ Reminder set for #${displayId} "${todo.title}"\n\n📅 ${formattedTime}${existingReminder ? "\n\n(Previous reminder was replaced)" : ""}`,
+    buttons: [
+      {
+        buttonId: `remind_cancel_${reminder.id}`,
+        buttonText: "Cancel Reminder",
+      },
+      { buttonId: `view_${todo.id}`, buttonText: "View Todo" },
+    ],
   });
 }
 
 async function handleReminders(ctx: CommandContext): Promise<void> {
+  const { message, user } = ctx;
+
+  if (user.teams.length === 0) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "You're not in any team yet.",
+    });
+    return;
+  }
+
+  const reminders = await reminderService.listPendingForUser(user.id);
+
+  if (reminders.length === 0) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "No pending reminders.\n\nSet one with: !remind <#> <time>",
+    });
+    return;
+  }
+
+  const reminderList = reminders
+    .map((r) => {
+      const formattedTime = formatReminderTime(r.remindAt);
+      const priorityEmoji = getPriorityEmoji(r.todo.priority);
+      return `${priorityEmoji} #${r.todo.displayId} ${r.todo.title}\n   ⏰ ${formattedTime}${r.snoozeCount > 0 ? ` (snoozed ${r.snoozeCount}x)` : ""}`;
+    })
+    .join("\n\n");
+
   await evolutionApi.sendText({
-    to: ctx.message.from,
-    text: "Reminders coming soon!",
+    to: message.from,
+    text: `⏰ *Your Reminders* (${reminders.length})\n\n${reminderList}\n\nUse !remind cancel <#> to cancel\nUse !snooze <#> <duration> to snooze`,
   });
 }
 
 async function handleSnooze(ctx: CommandContext): Promise<void> {
-  await evolutionApi.sendText({
-    to: ctx.message.from,
-    text: "Snooze coming soon!",
+  const { message, args, user } = ctx;
+
+  if (args.length === 0) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "Snooze a reminder.\n\nUsage:\n!snooze <#> <duration>\n\nPresets:\n• 1h - 1 hour\n• 3h - 3 hours\n• tomorrow - Tomorrow 9am\n\nOr use natural language:\n• !snooze 1 in 2 hours\n• !snooze 3 friday 5pm",
+    });
+    return;
+  }
+
+  const team = user.teams[0];
+  if (!team) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "You're not in any team.",
+    });
+    return;
+  }
+
+  const todoRef = args[0];
+  const durationText = args.slice(1).join(" ").toLowerCase();
+
+  if (!todoRef) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "Please specify a todo number.\n\nUsage: !snooze <#> <duration>",
+    });
+    return;
+  }
+
+  const displayId = parseInt(todoRef.replace("#", ""), 10);
+  if (isNaN(displayId)) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "Invalid todo number.",
+    });
+    return;
+  }
+
+  // Find the reminder
+  const reminder = await reminderService.getByTodoDisplayId(
+    team.teamId,
+    displayId,
+    user.id,
+  );
+
+  if (!reminder) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: `No pending reminder found for todo #${displayId}.`,
+    });
+    return;
+  }
+
+  // If no duration provided, show options
+  if (!durationText) {
+    await evolutionApi.sendButtons({
+      to: message.from,
+      text: `Snooze reminder for #${displayId} "${reminder.todo.title}"?`,
+      buttons: [
+        { buttonId: `snooze_1h_${reminder.id}`, buttonText: "1 hour" },
+        { buttonId: `snooze_3h_${reminder.id}`, buttonText: "3 hours" },
+        {
+          buttonId: `snooze_tomorrow_${reminder.id}`,
+          buttonText: "Tomorrow 9am",
+        },
+      ],
+    });
+    return;
+  }
+
+  // Parse duration
+  let snoozeUntil: Date;
+
+  // Handle preset durations
+  if (durationText === "1h" || durationText === "1 hour") {
+    snoozeUntil = new Date(Date.now() + 60 * 60 * 1000);
+  } else if (durationText === "3h" || durationText === "3 hours") {
+    snoozeUntil = new Date(Date.now() + 3 * 60 * 60 * 1000);
+  } else if (durationText === "tomorrow") {
+    // Tomorrow at 9am
+    snoozeUntil = new Date();
+    snoozeUntil.setDate(snoozeUntil.getDate() + 1);
+    snoozeUntil.setHours(9, 0, 0, 0);
+  } else {
+    // Try natural language parsing
+    const chronoResults = chrono.parse(durationText, new Date(), {
+      forwardDate: true,
+    });
+    const firstResult = chronoResults[0];
+
+    if (!firstResult) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: `Couldn't understand "${durationText}".\n\nUse presets: 1h, 3h, tomorrow\n\nOr try: "in 2 hours", "friday 5pm"`,
+      });
+      return;
+    }
+
+    snoozeUntil = firstResult.start.date();
+  }
+
+  // Validate snooze time is in the future
+  if (snoozeUntil.getTime() <= Date.now()) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "⚠️ Snooze time must be in the future.",
+    });
+    return;
+  }
+
+  // Perform the snooze
+  const updated = await reminderService.snooze(reminder.id, snoozeUntil);
+
+  if (!updated) {
+    await evolutionApi.sendText({
+      to: message.from,
+      text: "Failed to snooze reminder.",
+    });
+    return;
+  }
+
+  const formattedTime = formatReminderTime(snoozeUntil);
+
+  await evolutionApi.sendButtons({
+    to: message.from,
+    text: `😴 Reminder snoozed for #${displayId} "${reminder.todo.title}"\n\n⏰ New time: ${formattedTime}${updated.snoozeCount > 1 ? `\n\n(Snoozed ${updated.snoozeCount} times)` : ""}`,
+    buttons: [
+      {
+        buttonId: `remind_cancel_${updated.id}`,
+        buttonText: "Cancel Reminder",
+      },
+      { buttonId: `view_${reminder.todo.id}`, buttonText: "View Todo" },
+    ],
   });
 }
 
@@ -1012,6 +1318,12 @@ async function handleHelp(ctx: CommandContext): Promise<void> {
 !unassign <#> - Remove assignment
 !my - My assigned todos
 !assigned - Team assignments
+
+*Reminder Commands*
+!remind <#> <time> - Set reminder
+!remind cancel <#> - Cancel reminder
+!reminders - List your reminders
+!snooze <#> <duration> - Snooze
 
 *Modifiers*
 @category - Add category
@@ -1125,6 +1437,33 @@ function formatDate(date: Date): string {
     hour: "numeric",
     minute: "2-digit",
   });
+}
+
+function formatReminderTime(date: Date): string {
+  const now = new Date();
+  const diff = date.getTime() - now.getTime();
+  const hours = Math.floor(diff / (1000 * 60 * 60));
+  const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+
+  // Format the date part
+  const dateOptions: Intl.DateTimeFormatOptions = {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  };
+
+  const formattedDate = date.toLocaleDateString("en-US", dateOptions);
+
+  // Add relative time for nearby reminders
+  if (hours < 1 && minutes > 0) {
+    return `${formattedDate} (in ${minutes}m)`;
+  } else if (hours < 24) {
+    return `${formattedDate} (in ${hours}h ${minutes}m)`;
+  }
+
+  return formattedDate;
 }
 
 export const commandHandler = new CommandHandler();
