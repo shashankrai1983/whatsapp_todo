@@ -3,7 +3,7 @@ import { z } from "zod";
 import { createChildLogger } from "../utils/logger.js";
 import { messageRouter } from "./message-router.js";
 import { extractPhoneFromJid } from "../utils/phone.js";
-import { isMessageProcessed, markMessageProcessed } from "../utils/redis.js";
+import { tryMarkMessageProcessed } from "../utils/redis.js";
 
 const logger = createChildLogger("webhook");
 
@@ -101,17 +101,35 @@ function isGroupChat(jid: string): boolean {
 function parseMessage(data: unknown): ParsedMessage | null {
   try {
     const messageData = data as {
-      key: { remoteJid: string; fromMe: boolean; id: string };
+      key: {
+        remoteJid: string;
+        fromMe: boolean;
+        id: string;
+        remoteJidAlt?: string;
+        addressingMode?: string;
+      };
       message?: Record<string, unknown>;
       messageTimestamp?: number;
       pushName?: string;
+      source?: string;
     };
 
     const key = messageKeySchema.parse(messageData.key);
+    const isLidMessage = key.remoteJid.endsWith("@lid");
 
     // Skip messages from bot itself
+    // For LID format messages, Evolution API incorrectly sets fromMe=true for incoming messages
+    // Check source field: "android"/"ios" = user device, "web" = bot/API
     if (key.fromMe) {
-      return null;
+      if (isLidMessage && messageData.source && messageData.source !== "web") {
+        // This is actually an incoming message from user (LID format bug workaround)
+        logger.debug(
+          { source: messageData.source, remoteJid: key.remoteJid },
+          "LID message detected, treating as incoming",
+        );
+      } else {
+        return null;
+      }
     }
 
     const message = messageData.message;
@@ -119,11 +137,21 @@ function parseMessage(data: unknown): ParsedMessage | null {
       return null;
     }
 
+    // For LID messages, use remoteJidAlt (actual phone number) for responses
+    const extendedKey = messageData.key as {
+      remoteJid: string;
+      remoteJidAlt?: string;
+    };
+    const effectiveJid =
+      isLidMessage && extendedKey.remoteJidAlt
+        ? extendedKey.remoteJidAlt
+        : key.remoteJid;
+
     const parsed: ParsedMessage = {
       messageId: key.id,
-      from: key.remoteJid,
-      phoneNumber: extractPhoneFromJid(key.remoteJid),
-      isGroup: isGroupChat(key.remoteJid),
+      from: effectiveJid,
+      phoneNumber: extractPhoneFromJid(effectiveJid),
+      isGroup: isGroupChat(effectiveJid),
       timestamp: messageData.messageTimestamp ?? Date.now() / 1000,
     };
 
@@ -245,18 +273,18 @@ export async function handleWebhook(
       case "messages.upsert": {
         const message = parseMessage(data);
         if (message) {
-          // Check for duplicate message (deduplication)
+          // Atomic deduplication - prevents race conditions from duplicate webhooks
           try {
-            const isDuplicate = await isMessageProcessed(message.messageId);
-            if (isDuplicate) {
+            const isFirstProcessor = await tryMarkMessageProcessed(
+              message.messageId,
+            );
+            if (!isFirstProcessor) {
               logger.debug(
                 { messageId: message.messageId },
                 "Duplicate message, skipping",
               );
               return;
             }
-            // Mark as processed before handling
-            await markMessageProcessed(message.messageId);
           } catch (redisError) {
             // Log but continue - don't block messages if Redis is down
             logger.warn(

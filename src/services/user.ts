@@ -13,6 +13,7 @@ interface UserWithTeams {
   teams: Array<{
     teamId: string;
     teamName: string;
+    joinCode: string;
     role: string;
   }>;
 }
@@ -56,6 +57,7 @@ class UserService {
       teams: user.teamMemberships.map((m) => ({
         teamId: m.teamId,
         teamName: m.team.name,
+        joinCode: m.team.joinCode,
         role: m.role,
       })),
     };
@@ -84,6 +86,7 @@ class UserService {
       teams: user.teamMemberships.map((m) => ({
         teamId: m.teamId,
         teamName: m.team.name,
+        joinCode: m.team.joinCode,
         role: m.role,
       })),
     };

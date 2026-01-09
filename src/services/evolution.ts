@@ -114,10 +114,21 @@ class EvolutionApiService {
 
     logger.debug({ to, buttonCount: buttons.length }, "Sending button message");
 
-    await this.client.post(
-      `/message/sendButtons/${this.instanceName}`,
-      payload,
-    );
+    try {
+      await this.client.post(
+        `/message/sendButtons/${this.instanceName}`,
+        payload,
+      );
+    } catch (error) {
+      // Fallback to text message for WhatsApp Business compatibility
+      logger.warn({ to, error }, "Button message failed, falling back to text");
+      const buttonList = buttons
+        .slice(0, 3)
+        .map((btn) => `• ${btn.buttonText}`)
+        .join("\n");
+      const fallbackText = `${text}${footer ? `\n\n${footer}` : ""}\n\n*Options:*\n${buttonList}`;
+      await this.sendText({ to, text: fallbackText });
+    }
   }
 
   async sendList({
@@ -146,7 +157,22 @@ class EvolutionApiService {
 
     logger.debug({ to, sectionCount: sections.length }, "Sending list message");
 
-    await this.client.post(`/message/sendList/${this.instanceName}`, payload);
+    try {
+      await this.client.post(`/message/sendList/${this.instanceName}`, payload);
+    } catch (error) {
+      // Fallback to text message for WhatsApp Business compatibility
+      logger.warn({ to, error }, "List message failed, falling back to text");
+      const listItems = sections
+        .flatMap((section) =>
+          section.rows.slice(0, 10).map((row) => {
+            const desc = row.description ? ` - ${row.description}` : "";
+            return `• ${row.title}${desc}`;
+          }),
+        )
+        .join("\n");
+      const fallbackText = `*${title}*\n\n${description}\n\n${listItems}${footer ? `\n\n${footer}` : ""}`;
+      await this.sendText({ to, text: fallbackText });
+    }
   }
 
   async sendMedia({

@@ -77,6 +77,23 @@ export async function markMessageProcessed(
 }
 
 /**
+ * Atomically check and mark message as processed (race-condition safe)
+ * Uses SETNX to ensure only one processor handles each message
+ * @param messageId - WhatsApp message ID
+ * @param ttlSeconds - TTL in seconds (default: 1 hour)
+ * @returns true if this is the first processor (message was NOT previously processed)
+ */
+export async function tryMarkMessageProcessed(
+  messageId: string,
+  ttlSeconds: number = 3600,
+): Promise<boolean> {
+  const key = `msg:${messageId}`;
+  // SET key value EX ttl NX - sets only if key doesn't exist, returns "OK" if set, null if already exists
+  const result = await redis.set(key, "1", "EX", ttlSeconds, "NX");
+  return result === "OK";
+}
+
+/**
  * Cache helper for general use
  */
 export const cache = {

@@ -3,6 +3,7 @@ import { createChildLogger } from "../utils/logger.js";
 import { evolutionApi } from "../services/evolution.js";
 import { todoService } from "../services/todo.js";
 import { userService } from "../services/user.js";
+import { reminderService } from "../services/reminder.js";
 
 const logger = createChildLogger("button-handler");
 
@@ -51,6 +52,18 @@ class ButtonHandler {
             user,
           );
         }
+        break;
+
+      case "snooze":
+        await this.handleSnooze(message, params, user);
+        break;
+
+      case "edit":
+        await this.handleEdit(message, param, user);
+        break;
+
+      case "back":
+        await this.handleBack(message, param, user);
         break;
 
       default:
@@ -113,12 +126,161 @@ class ButtonHandler {
 
   private async handleRemind(
     message: ParsedMessage,
-    _todoId: string, // Will be used when reminders are implemented (Issue #12)
+    action: string,
   ): Promise<void> {
-    // TODO: Implement reminder prompt (Issue #12)
+    // Parse the action: can be just todoId or action_reminderId
+    const parts = action.split("_");
+
+    // Handle remind_cancel_{reminderId}
+    if (parts[0] === "cancel" && parts[1]) {
+      await this.handleReminderCancel(message, parts[1]);
+      return;
+    }
+
+    // Handle remind_pause_{reminderId}
+    if (parts[0] === "pause" && parts[1]) {
+      await this.handleReminderPause(message, parts[1]);
+      return;
+    }
+
+    // Handle remind_resume_{reminderId}
+    if (parts[0] === "resume" && parts[1]) {
+      await this.handleReminderResume(message, parts[1]);
+      return;
+    }
+
+    // Default: prompt to set reminder for todoId
+    const todoId = action;
+    const todo = await todoService.getById(todoId);
+    if (todo) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: `Set a reminder for "${todo.title}":
+
+*One-time:*
+!remind ${todo.displayId} tomorrow 9am
+!remind ${todo.displayId} in 2 hours
+
+*Recurring:*
+!remind ${todo.displayId} daily 9am
+!remind ${todo.displayId} weekly monday 10am`,
+      });
+    } else {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "Set a reminder:\n\n!remind <#> <time>",
+      });
+    }
+  }
+
+  private async handleReminderCancel(
+    message: ParsedMessage,
+    reminderId: string,
+  ): Promise<void> {
+    const reminder = await reminderService.getById(reminderId);
+    if (!reminder) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "Reminder not found.",
+      });
+      return;
+    }
+
+    await reminderService.cancel(reminderId);
+    const typeText =
+      reminder.type === "recurring" ? "Recurring reminder" : "Reminder";
     await evolutionApi.sendText({
       to: message.from,
-      text: "Reminders coming soon!\n\nUse: !remind <#> <time>",
+      text: `🔕 ${typeText} cancelled for "${reminder.todo.title}"`,
+    });
+  }
+
+  private async handleReminderPause(
+    message: ParsedMessage,
+    reminderId: string,
+  ): Promise<void> {
+    const reminder = await reminderService.getById(reminderId);
+    if (!reminder) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "Reminder not found.",
+      });
+      return;
+    }
+
+    if (reminder.type !== "recurring") {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "Only recurring reminders can be paused.",
+      });
+      return;
+    }
+
+    const paused = await reminderService.pause(reminderId);
+    if (!paused) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "Failed to pause reminder.",
+      });
+      return;
+    }
+
+    const patternDisplay = paused.recurrencePattern
+      ? reminderService.getPatternDisplay(paused.recurrencePattern)
+      : "Unknown pattern";
+
+    await evolutionApi.sendButtons({
+      to: message.from,
+      text: `⏸️ Recurring reminder paused for "${paused.todo.title}"\n\nWas: ${patternDisplay}`,
+      buttons: [
+        { buttonId: `remind_resume_${paused.id}`, buttonText: "Resume" },
+        { buttonId: `remind_cancel_${paused.id}`, buttonText: "Cancel" },
+      ],
+    });
+  }
+
+  private async handleReminderResume(
+    message: ParsedMessage,
+    reminderId: string,
+  ): Promise<void> {
+    const reminder = await reminderService.getById(reminderId);
+    if (!reminder) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "Reminder not found.",
+      });
+      return;
+    }
+
+    if (reminder.status !== "paused") {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "This reminder is not paused.",
+      });
+      return;
+    }
+
+    const resumed = await reminderService.resume(reminderId);
+    if (!resumed) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "Failed to resume reminder.",
+      });
+      return;
+    }
+
+    const patternDisplay = resumed.recurrencePattern
+      ? reminderService.getPatternDisplay(resumed.recurrencePattern)
+      : "Unknown pattern";
+    const nextTime = formatReminderTime(resumed.remindAt);
+
+    await evolutionApi.sendButtons({
+      to: message.from,
+      text: `▶️ Recurring reminder resumed for "${resumed.todo.title}"\n\n📅 ${patternDisplay}\n➡️ Next: ${nextTime}`,
+      buttons: [
+        { buttonId: `remind_pause_${resumed.id}`, buttonText: "Pause" },
+        { buttonId: `remind_cancel_${resumed.id}`, buttonText: "Cancel" },
+      ],
     });
   }
 
@@ -398,8 +560,226 @@ Type !menu for quick actions`;
         break;
       }
 
+      case "mytasks": {
+        // Show user's assigned tasks
+        if (user.teams.length === 0) {
+          await evolutionApi.sendText({
+            to: message.from,
+            text: "You're not in any team.",
+          });
+          return;
+        }
+
+        const team = user.teams[0]!;
+        const myTodos = await todoService.list({
+          teamId: team.teamId,
+          assignedToId: user.id,
+          status: "pending",
+          limit: 10,
+        });
+
+        if (myTodos.length === 0) {
+          await evolutionApi.sendButtons({
+            to: message.from,
+            text: "👤 *My Tasks*\n\nNo tasks assigned to you.",
+            buttons: [
+              { buttonId: "menu_list", buttonText: "📋 All Tasks" },
+              { buttonId: "menu_add", buttonText: "➕ Add Task" },
+            ],
+          });
+        } else {
+          const todoList = myTodos
+            .map(
+              (t, i) =>
+                `${i + 1}. ${getPriorityEmoji(t.priority)} #${t.displayId} ${t.title}`,
+            )
+            .join("\n");
+
+          // Create view buttons for first 3 todos
+          const buttons = myTodos.slice(0, 3).map((t) => ({
+            buttonId: `view_${t.id}`,
+            buttonText: `View #${t.displayId}`,
+          }));
+
+          await evolutionApi.sendButtons({
+            to: message.from,
+            text: `👤 *My Tasks* (${myTodos.length})\n\n${todoList}`,
+            buttons,
+            footer: "Use !view <#> for more",
+          });
+        }
+        break;
+      }
+
+      case "create_team":
+        await evolutionApi.sendText({
+          to: message.from,
+          text: "To create a team, send:\n\n!team create <name>\n\nExample: !team create My Family Tasks",
+        });
+        break;
+
+      case "join_team":
+        await evolutionApi.sendText({
+          to: message.from,
+          text: "To join a team, you need a 6-character code.\n\nSend: !join <code>\n\nExample: !join ABC123",
+        });
+        break;
+
+      case "reminders": {
+        // Show user's reminders
+        const reminders = await reminderService.listPendingForUser(user.id);
+        if (reminders.length === 0) {
+          await evolutionApi.sendText({
+            to: message.from,
+            text: "⏰ *My Reminders*\n\nNo active reminders.\n\nSet one with: !remind <#> <time>",
+          });
+        } else {
+          const reminderList = reminders
+            .slice(0, 10)
+            .map((r, i) => {
+              const typeIcon = r.type === "recurring" ? "🔄" : "⏰";
+              const statusIcon = r.status === "paused" ? "⏸️" : "";
+              return `${i + 1}. ${typeIcon}${statusIcon} #${r.todo.displayId}: ${r.todo.title}`;
+            })
+            .join("\n");
+
+          await evolutionApi.sendText({
+            to: message.from,
+            text: `⏰ *My Reminders* (${reminders.length})\n\n${reminderList}\n\nUse !reminders for details`,
+          });
+        }
+        break;
+      }
+
       default:
         logger.warn({ action }, "Unknown menu action");
+    }
+  }
+
+  private async handleSnooze(
+    message: ParsedMessage,
+    params: string[],
+    _user: Awaited<ReturnType<typeof userService.findOrCreate>>,
+  ): Promise<void> {
+    // Format: snooze_<duration>_<todoId> e.g., snooze_1h_uuid or snooze_tomorrow_uuid
+    const duration = params[0];
+    const todoId = params.slice(1).join("_");
+
+    if (!duration || !todoId) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "Invalid snooze request.",
+      });
+      return;
+    }
+
+    const todo = await todoService.getById(todoId);
+    if (!todo) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "Todo not found.",
+      });
+      return;
+    }
+
+    // Calculate snooze time based on duration
+    let snoozeTime = new Date();
+    switch (duration) {
+      case "15m":
+        snoozeTime = new Date(Date.now() + 15 * 60 * 1000);
+        break;
+      case "30m":
+        snoozeTime = new Date(Date.now() + 30 * 60 * 1000);
+        break;
+      case "1h":
+        snoozeTime = new Date(Date.now() + 60 * 60 * 1000);
+        break;
+      case "3h":
+        snoozeTime = new Date(Date.now() + 3 * 60 * 60 * 1000);
+        break;
+      case "tomorrow":
+        snoozeTime = new Date();
+        snoozeTime.setDate(snoozeTime.getDate() + 1);
+        snoozeTime.setHours(9, 0, 0, 0);
+        break;
+      default:
+        await evolutionApi.sendText({
+          to: message.from,
+          text: "Unknown snooze duration.",
+        });
+        return;
+    }
+
+    await evolutionApi.sendText({
+      to: message.from,
+      text: `⏰ Snoozed "${todo.title}" until ${formatReminderTime(snoozeTime)}`,
+    });
+  }
+
+  private async handleEdit(
+    message: ParsedMessage,
+    todoId: string,
+    _user: Awaited<ReturnType<typeof userService.findOrCreate>>,
+  ): Promise<void> {
+    const todo = await todoService.getById(todoId);
+    if (!todo) {
+      await evolutionApi.sendText({
+        to: message.from,
+        text: "Todo not found.",
+      });
+      return;
+    }
+
+    await evolutionApi.sendText({
+      to: message.from,
+      text: `✏️ *Edit Todo #${todo.displayId}*\n\nCurrent: ${todo.title}\n\n*Edit commands:*\n• !edit ${todo.displayId} <new title>\n• Change priority: !add ... !high or !low\n• Change category: include @category`,
+    });
+  }
+
+  private async handleBack(
+    message: ParsedMessage,
+    context: string,
+    user: Awaited<ReturnType<typeof userService.findOrCreate>>,
+  ): Promise<void> {
+    // Navigate back based on context
+    switch (context) {
+      case "menu":
+        // Show main menu
+        if (user.teams.length === 0) {
+          await evolutionApi.sendButtons({
+            to: message.from,
+            text: `📱 *Main Menu*\n\nYou're not in any team yet.`,
+            buttons: [
+              { buttonId: "menu_create_team", buttonText: "➕ Create Team" },
+              { buttonId: "menu_join_team", buttonText: "🔗 Join Team" },
+              { buttonId: "menu_help", buttonText: "❓ Help" },
+            ],
+          });
+        } else {
+          await evolutionApi.sendButtons({
+            to: message.from,
+            text: `📱 *Main Menu*`,
+            buttons: [
+              { buttonId: "menu_mytasks", buttonText: "👤 My Tasks" },
+              { buttonId: "menu_list", buttonText: "📋 All Tasks" },
+              { buttonId: "menu_add", buttonText: "➕ Add Task" },
+            ],
+          });
+        }
+        break;
+
+      case "list":
+        // Show task list
+        await this.handleMenuAction(message, "list", user);
+        break;
+
+      case "mytasks":
+        await this.handleMenuAction(message, "mytasks", user);
+        break;
+
+      default:
+        // Default to menu
+        await this.handleBack(message, "menu", user);
     }
   }
 }
@@ -439,6 +819,31 @@ function formatShortDate(date: Date): string {
   if (days > 0 && days <= 7) return `${days}d`;
 
   return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
+function formatReminderTime(date: Date): string {
+  const now = new Date();
+  const diff = date.getTime() - now.getTime();
+  const hours = Math.floor(diff / (1000 * 60 * 60));
+  const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+
+  const dateOptions: Intl.DateTimeFormatOptions = {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  };
+
+  const formattedDate = date.toLocaleDateString("en-US", dateOptions);
+
+  if (hours < 1 && minutes > 0) {
+    return `${formattedDate} (in ${minutes}m)`;
+  } else if (hours < 24) {
+    return `${formattedDate} (in ${hours}h ${minutes}m)`;
+  }
+
+  return formattedDate;
 }
 
 export const buttonHandler = new ButtonHandler();

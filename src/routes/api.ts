@@ -68,7 +68,10 @@ router.get("/todos", async (req: Request, res: Response) => {
       offset: query.offset,
     });
 
-    const total = await todoService.count(query.teamId, query.status);
+    const total = await todoService.count({
+      teamId: query.teamId,
+      status: query.status,
+    });
 
     res.json({
       todos,

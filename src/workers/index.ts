@@ -4,6 +4,7 @@ import { config } from "../config/index.js";
 import { connectDatabase } from "../utils/db.js";
 import { evolutionApi } from "../services/evolution.js";
 import { prisma } from "../utils/db.js";
+import { reminderService } from "../services/reminder.js";
 
 const logger = createChildLogger("worker");
 
@@ -55,14 +56,25 @@ const reminderWorker = new Worker(
           24 * 60 * 60 * 1000;
 
       if (isWithin24Hours) {
-        // Send rich message with buttons
+        // Send rich message with buttons - use 3 quick action buttons
+        const priorityEmoji =
+          reminder.todo.priority === "high"
+            ? "🔴"
+            : reminder.todo.priority === "low"
+              ? "🟢"
+              : "🟡";
         await evolutionApi.sendButtons({
           to: phoneJid,
-          text: `⏰ *Reminder*\n\n${reminder.todo.title}`,
+          text: `⏰ *Reminder*\n\n${priorityEmoji} *#${reminder.todo.displayId}:* ${reminder.todo.title}`,
           buttons: [
-            { buttonId: `done_${todoId}`, buttonText: "✅ Done" },
-            { buttonId: `snooze_${reminderId}_1h`, buttonText: "🔔 Snooze 1h" },
+            { buttonId: `done_${todoId}`, buttonText: "✅ Mark Done" },
+            { buttonId: `snooze_1h_${todoId}`, buttonText: "⏰ Snooze 1h" },
+            {
+              buttonId: `snooze_tomorrow_${todoId}`,
+              buttonText: "📅 Tomorrow",
+            },
           ],
+          footer: type === "recurring" ? "Recurring reminder" : undefined,
         });
       } else {
         // Send template message for 24+ hour window
@@ -73,16 +85,22 @@ const reminderWorker = new Worker(
         });
       }
 
-      // Update reminder status
-      await prisma.reminder.update({
-        where: { id: reminderId },
-        data: { status: "sent" },
-      });
-
-      // Handle recurring reminders
+      // Handle recurring reminders - schedule next occurrence before marking sent
       if (type === "recurring" && reminder.recurrencePattern) {
-        // TODO: Schedule next occurrence (Issue #13)
         logger.info({ reminderId }, "Recurring reminder - scheduling next");
+        const next = await reminderService.scheduleNextOccurrence(reminderId);
+        if (next) {
+          logger.info(
+            { reminderId, nextRemindAt: next.remindAt },
+            "Scheduled next occurrence",
+          );
+        }
+      } else {
+        // For one-time reminders, mark as sent
+        await prisma.reminder.update({
+          where: { id: reminderId },
+          data: { status: "sent" },
+        });
       }
 
       // Handle escalation reminders

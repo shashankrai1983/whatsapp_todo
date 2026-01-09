@@ -444,11 +444,16 @@ class TodoService {
     });
   }
 
-  async count(teamId: string, status?: string): Promise<number> {
+  async count(options: {
+    teamId: string;
+    status?: string;
+    assignedToId?: string;
+  }): Promise<number> {
     return prisma.todo.count({
       where: {
-        teamId,
-        ...(status && { status }),
+        teamId: options.teamId,
+        ...(options.status && { status: options.status }),
+        ...(options.assignedToId && { assignedToId: options.assignedToId }),
       },
     });
   }

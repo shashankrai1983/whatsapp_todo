@@ -51,6 +51,7 @@ services:
       - LOG_LEVEL=DEBUG
       - LOG_COLOR=true
       - DEL_INSTANCE=false
+      - LANGUAGE=en
     volumes:
       - evolution_instances:/evolution/instances
     depends_on:

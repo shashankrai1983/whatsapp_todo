@@ -1,6 +1,11 @@
 import { prisma } from "../utils/db.js";
 import { createChildLogger } from "../utils/logger.js";
 import { reminderQueue } from "../workers/index.js";
+import {
+  parseRecurrencePattern,
+  calculateNextOccurrence,
+  formatRecurrencePattern,
+} from "../utils/recurrence.js";
 
 const logger = createChildLogger("reminder-service");
 
@@ -380,7 +385,7 @@ class ReminderService {
    */
   async cancelAllForTodo(todoId: string): Promise<number> {
     const reminders = await prisma.reminder.findMany({
-      where: { todoId, status: "pending" },
+      where: { todoId, status: { in: ["pending", "paused"] } },
     });
 
     // Remove all jobs
@@ -397,7 +402,7 @@ class ReminderService {
 
     // Update all reminders
     const result = await prisma.reminder.updateMany({
-      where: { todoId, status: "pending" },
+      where: { todoId, status: { in: ["pending", "paused"] } },
       data: { status: "cancelled" },
     });
 
@@ -406,6 +411,327 @@ class ReminderService {
       "Cancelled all reminders for todo",
     );
     return result.count;
+  }
+
+  /**
+   * List recurring reminders for a user
+   */
+  async listRecurringForUser(userId: string): Promise<ReminderWithRelations[]> {
+    return prisma.reminder.findMany({
+      where: {
+        userId,
+        type: "recurring",
+        status: { in: ["pending", "paused"] },
+      },
+      include: {
+        todo: {
+          select: {
+            id: true,
+            displayId: true,
+            title: true,
+            priority: true,
+            category: true,
+            dueDate: true,
+          },
+        },
+        user: {
+          select: {
+            id: true,
+            phoneNumber: true,
+            name: true,
+          },
+        },
+      },
+      orderBy: { remindAt: "asc" },
+    });
+  }
+
+  /**
+   * Pause a recurring reminder
+   */
+  async pause(reminderId: string): Promise<ReminderWithRelations | null> {
+    const reminder = await this.getById(reminderId);
+    if (!reminder) return null;
+
+    if (reminder.type !== "recurring") {
+      logger.warn({ reminderId }, "Attempted to pause non-recurring reminder");
+      return null;
+    }
+
+    // Remove the BullMQ job if it exists
+    if (reminder.jobId) {
+      try {
+        const job = await reminderQueue.getJob(reminder.jobId);
+        if (job) {
+          await job.remove();
+          logger.info({ jobId: reminder.jobId }, "Removed scheduled job");
+        }
+      } catch (error) {
+        logger.warn({ error, jobId: reminder.jobId }, "Failed to remove job");
+      }
+    }
+
+    // Update reminder status to paused
+    const updated = await prisma.reminder.update({
+      where: { id: reminderId },
+      data: { status: "paused", jobId: null },
+      include: {
+        todo: {
+          select: {
+            id: true,
+            displayId: true,
+            title: true,
+            priority: true,
+            category: true,
+            dueDate: true,
+          },
+        },
+        user: {
+          select: {
+            id: true,
+            phoneNumber: true,
+            name: true,
+          },
+        },
+      },
+    });
+
+    logger.info({ reminderId }, "Recurring reminder paused");
+    return updated;
+  }
+
+  /**
+   * Resume a paused recurring reminder
+   */
+  async resume(reminderId: string): Promise<ReminderWithRelations | null> {
+    const reminder = await this.getById(reminderId);
+    if (!reminder) return null;
+
+    if (reminder.type !== "recurring" || reminder.status !== "paused") {
+      logger.warn(
+        { reminderId, type: reminder.type, status: reminder.status },
+        "Cannot resume: not a paused recurring reminder",
+      );
+      return null;
+    }
+
+    if (!reminder.recurrencePattern) {
+      logger.error({ reminderId }, "No recurrence pattern found");
+      return null;
+    }
+
+    // Parse the pattern and calculate next occurrence
+    const pattern = parseRecurrencePattern(reminder.recurrencePattern);
+    if (!pattern) {
+      logger.error(
+        { reminderId, recurrencePattern: reminder.recurrencePattern },
+        "Failed to parse recurrence pattern",
+      );
+      return null;
+    }
+
+    const nextOccurrence = calculateNextOccurrence(pattern);
+
+    // Schedule new job
+    const delay = nextOccurrence.getTime() - Date.now();
+    const job = await reminderQueue.add(
+      `reminder_${reminder.id}_resumed`,
+      {
+        type: "recurring",
+        reminderId: reminder.id,
+        todoId: reminder.todoId,
+        userId: reminder.userId,
+      },
+      {
+        delay: Math.max(delay, 0),
+        removeOnComplete: true,
+        removeOnFail: false,
+      },
+    );
+
+    // Update reminder
+    const updated = await prisma.reminder.update({
+      where: { id: reminderId },
+      data: {
+        status: "pending",
+        remindAt: nextOccurrence,
+        jobId: job.id,
+      },
+      include: {
+        todo: {
+          select: {
+            id: true,
+            displayId: true,
+            title: true,
+            priority: true,
+            category: true,
+            dueDate: true,
+          },
+        },
+        user: {
+          select: {
+            id: true,
+            phoneNumber: true,
+            name: true,
+          },
+        },
+      },
+    });
+
+    logger.info(
+      { reminderId, nextOccurrence, jobId: job.id },
+      "Recurring reminder resumed",
+    );
+    return updated;
+  }
+
+  /**
+   * Schedule the next occurrence of a recurring reminder
+   * Called by the worker after a reminder fires
+   */
+  async scheduleNextOccurrence(
+    reminderId: string,
+  ): Promise<ReminderWithRelations | null> {
+    const reminder = await this.getById(reminderId);
+    if (!reminder) return null;
+
+    if (reminder.type !== "recurring" || !reminder.recurrencePattern) {
+      logger.warn({ reminderId }, "Not a recurring reminder or no pattern");
+      return null;
+    }
+
+    // Check if the todo is still pending
+    const todo = await prisma.todo.findUnique({
+      where: { id: reminder.todoId },
+    });
+
+    if (!todo || todo.status !== "pending") {
+      logger.info(
+        { reminderId, todoStatus: todo?.status },
+        "Todo completed or deleted, stopping recurrence",
+      );
+      await prisma.reminder.update({
+        where: { id: reminderId },
+        data: { status: "completed" },
+      });
+      return null;
+    }
+
+    // Parse the pattern and calculate next occurrence
+    const pattern = parseRecurrencePattern(reminder.recurrencePattern);
+    if (!pattern) {
+      logger.error(
+        { reminderId, recurrencePattern: reminder.recurrencePattern },
+        "Failed to parse recurrence pattern",
+      );
+      return null;
+    }
+
+    const nextOccurrence = calculateNextOccurrence(pattern);
+
+    // Schedule next job
+    const delay = nextOccurrence.getTime() - Date.now();
+    const job = await reminderQueue.add(
+      `reminder_${reminder.id}_next`,
+      {
+        type: "recurring",
+        reminderId: reminder.id,
+        todoId: reminder.todoId,
+        userId: reminder.userId,
+      },
+      {
+        delay: Math.max(delay, 0),
+        removeOnComplete: true,
+        removeOnFail: false,
+      },
+    );
+
+    // Update reminder with new time and job ID
+    const updated = await prisma.reminder.update({
+      where: { id: reminderId },
+      data: {
+        remindAt: nextOccurrence,
+        jobId: job.id,
+        status: "pending",
+      },
+      include: {
+        todo: {
+          select: {
+            id: true,
+            displayId: true,
+            title: true,
+            priority: true,
+            category: true,
+            dueDate: true,
+          },
+        },
+        user: {
+          select: {
+            id: true,
+            phoneNumber: true,
+            name: true,
+          },
+        },
+      },
+    });
+
+    logger.info(
+      { reminderId, nextOccurrence, jobId: job.id },
+      "Scheduled next occurrence",
+    );
+    return updated;
+  }
+
+  /**
+   * Get the recurrence pattern display string for a reminder
+   */
+  getPatternDisplay(recurrencePattern: string): string {
+    const pattern = parseRecurrencePattern(recurrencePattern);
+    if (!pattern) return recurrencePattern;
+    return formatRecurrencePattern(pattern);
+  }
+
+  /**
+   * Get recurring reminder by todo display ID for a user
+   */
+  async getRecurringByTodoDisplayId(
+    teamId: string,
+    displayId: number,
+    userId: string,
+  ): Promise<ReminderWithRelations | null> {
+    const todo = await prisma.todo.findFirst({
+      where: { teamId, displayId },
+    });
+
+    if (!todo) return null;
+
+    return prisma.reminder.findFirst({
+      where: {
+        todoId: todo.id,
+        userId,
+        type: "recurring",
+        status: { in: ["pending", "paused"] },
+      },
+      include: {
+        todo: {
+          select: {
+            id: true,
+            displayId: true,
+            title: true,
+            priority: true,
+            category: true,
+            dueDate: true,
+          },
+        },
+        user: {
+          select: {
+            id: true,
+            phoneNumber: true,
+            name: true,
+          },
+        },
+      },
+    });
   }
 }
 
